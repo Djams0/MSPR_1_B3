@@ -1,11 +1,12 @@
+import csv
 import json
+import math
 import os
 import subprocess
 import sys
 from shutil import which
 from datetime import datetime
 from pathlib import Path
-from urllib.error import URLError
 from urllib.request import Request, urlopen
 from threading import Lock
 
@@ -20,11 +21,19 @@ router = APIRouter(prefix="/api/internal", tags=["internal"])
 
 APP_DIR = Path(__file__).resolve().parents[1]
 PROJECT_ROOT = APP_DIR.parents[2] if len(APP_DIR.parents) > 2 else Path("/app")
-QUALITY_REPORT = APP_DIR / "reports" / "quality_reports.json"
-DIAGNOSTIC_REPORTS = [
-    PROJECT_ROOT / "data" / "audit" / "diagnostic_report.json",
-    Path("/app/data/audit/diagnostic_report.json"),
-]
+IA_MODELS_DIR = PROJECT_ROOT / "ia" / "models"
+IA_REPORTS_DIR = PROJECT_ROOT / "ia" / "reports"
+
+IA_MANIFEST = IA_MODELS_DIR / "forecast_manifest.json"
+IA_CLASSIFIER = IA_MODELS_DIR / "forecast_classifier.joblib"
+IA_REGRESSOR = IA_MODELS_DIR / "forecast_regressor.joblib"
+
+IA_CLASSIFICATION_REPORT = (
+    IA_REPORTS_DIR / "comparison_classification.csv"
+)
+IA_REGRESSION_REPORT = (
+    IA_REPORTS_DIR / "comparison_regression.csv"
+)
 
 PROMETHEUS_URLS = [
     os.getenv("PROMETHEUS_URL", "http://prometheus:9090"),
@@ -51,6 +60,73 @@ def _read_json(path):
     except Exception as exc:
         return {"error": str(exc), "path": str(path)}
     return None
+
+
+def _data_report_candidates(*parts):
+    return [
+        PROJECT_ROOT / "data" / Path(*parts),
+        Path("/app/data") / Path(*parts),
+    ]
+
+
+def _first_report(paths):
+    for path in paths:
+        report = _read_json(path)
+        if report is not None:
+            return report, path
+    return None, None
+
+
+def _latest_data_mtime_ns():
+    data_root = next(
+        (path for path in [PROJECT_ROOT / "data", Path("/app/data")] if path.exists()),
+        None,
+    )
+    if not data_root:
+        return None
+
+    latest = None
+    for directory_name in ("raw", "processed", "warehouse"):
+        directory = data_root / directory_name
+        if not directory.exists():
+            continue
+        for path in directory.rglob("*"):
+            try:
+                if path.is_file():
+                    mtime = path.stat().st_mtime_ns
+                    latest = mtime if latest is None else max(latest, mtime)
+            except OSError:
+                continue
+    return latest
+
+
+def _report_metadata(path, latest_data_mtime_ns=None):
+    if not path or not path.exists():
+        return {
+            "available": False,
+            "stale": True,
+            "report_modified_at": None,
+            "latest_data_at": None,
+        }
+
+    report_mtime_ns = path.stat().st_mtime_ns
+    return {
+        "available": True,
+        "stale": bool(
+            latest_data_mtime_ns and report_mtime_ns < latest_data_mtime_ns
+        ),
+        "report_modified_at": datetime.fromtimestamp(
+            report_mtime_ns / 1_000_000_000
+        ).isoformat(timespec="seconds"),
+        "latest_data_at": (
+            datetime.fromtimestamp(
+                latest_data_mtime_ns / 1_000_000_000
+            ).isoformat(timespec="seconds")
+            if latest_data_mtime_ns
+            else None
+        ),
+        "path": str(path),
+    }
 
 
 def _http_json(url, timeout=2):
@@ -281,13 +357,377 @@ def _quick_diagnostic_report(reason=None):
 
 
 def _reports_summary():
-    quality = _read_json(QUALITY_REPORT) or {}
-    diagnostic = None
-    for path in DIAGNOSTIC_REPORTS:
-        diagnostic = _read_json(path)
-        if diagnostic:
-            break
-    return {"quality": quality, "diagnostic": diagnostic}
+    quality, quality_path = _first_report(
+        _data_report_candidates("warehouse", "quality_reports.json")
+    )
+    diagnostic, diagnostic_path = _first_report(
+        _data_report_candidates("audit", "diagnostic_report.json")
+    )
+    latest_data_mtime_ns = _latest_data_mtime_ns()
+    return {
+        "quality": quality or {},
+        "quality_meta": _report_metadata(quality_path),
+        "diagnostic": diagnostic,
+        "diagnostic_meta": _report_metadata(
+            diagnostic_path, latest_data_mtime_ns
+        ),
+    }
+
+def _read_benchmark_csv(path):
+    """
+    Lit un petit rapport CSV IA sans dépendance supplémentaire.
+
+    Les rapports sont générés par le pipeline ML dans ia/reports/.
+    Si le fichier n'existe pas, la supervision continue simplement
+    sans benchmark.
+    """
+    if not path.exists():
+        return []
+
+    try:
+        rows = []
+
+        with path.open(
+            "r",
+            encoding="utf-8",
+            newline="",
+        ) as file:
+            reader = csv.DictReader(file)
+
+            for row in reader:
+                cleaned = {}
+
+                for key, value in row.items():
+                    if value is None:
+                        cleaned[key] = None
+                        continue
+
+                    value = value.strip()
+
+                    if value == "":
+                        cleaned[key] = None
+                        continue
+
+                    if value.lower() == "true":
+                        cleaned[key] = True
+                        continue
+
+                    if value.lower() == "false":
+                        cleaned[key] = False
+                        continue
+
+                    try:
+                        number = float(value)
+
+                        cleaned[key] = (
+                            int(number)
+                            if number.is_integer()
+                            else number
+                        )
+                    except ValueError:
+                        cleaned[key] = value
+
+                rows.append(cleaned)
+
+        return rows
+
+    except (OSError, csv.Error):
+        return []
+
+
+def _benchmark_payload(path, metric, lower_is_better=False):
+    rows = _read_benchmark_csv(path)
+
+    valid_rows = [
+        row
+        for row in rows
+        if isinstance(row.get(metric), (int, float))
+    ]
+
+    best_model = None
+
+    if valid_rows:
+        if lower_is_better:
+            best = min(
+                valid_rows,
+                key=lambda row: row[metric],
+            )
+        else:
+            best = max(
+                valid_rows,
+                key=lambda row: row[metric],
+            )
+
+        best_model = best.get("model")
+
+    return {
+        "available": bool(rows),
+        "best_model": best_model,
+        "rows": rows,
+    }
+
+def _ia_summary():
+    artifacts = {
+        "manifest": False,
+        "classifier": False,
+        "regressor": False,
+    }
+
+    try:
+        artifacts = {
+            "manifest": IA_MANIFEST.exists(),
+            "classifier": IA_CLASSIFIER.exists(),
+            "regressor": IA_REGRESSOR.exists(),
+        }
+
+        if not artifacts["manifest"]:
+            return {
+                "available": False,
+                "status": "unavailable",
+                "artifacts": artifacts,
+                "error": "Manifest IA introuvable",
+            }
+
+        manifest = json.loads(
+            IA_MANIFEST.read_text(encoding="utf-8")
+        )
+
+        if not isinstance(manifest, dict):
+            raise ValueError(
+                "Le manifest IA doit etre un objet JSON"
+            )
+
+        classification = manifest.get(
+            "classification",
+            {},
+        )
+        regression = manifest.get(
+            "regression",
+            {},
+        )
+        units = manifest.get(
+            "units",
+            {},
+        )
+
+        classification = (
+            classification
+            if isinstance(classification, dict)
+            else {}
+        )
+        regression = (
+            regression
+            if isinstance(regression, dict)
+            else {}
+        )
+        units = (
+            units
+            if isinstance(units, dict)
+            else {}
+        )
+
+        classification_holdout = classification.get(
+            "final_holdout",
+            {},
+        )
+        regression_holdout = regression.get(
+            "final_holdout",
+            {},
+        )
+
+        classification_selection = classification.get(
+            "selection",
+            {},
+        )
+        regression_selection = regression.get(
+            "selection",
+            {},
+        )
+
+        classification_holdout = (
+            classification_holdout
+            if isinstance(classification_holdout, dict)
+            else {}
+        )
+        regression_holdout = (
+            regression_holdout
+            if isinstance(regression_holdout, dict)
+            else {}
+        )
+
+        classification_selection = (
+            classification_selection
+            if isinstance(classification_selection, dict)
+            else {}
+        )
+        regression_selection = (
+            regression_selection
+            if isinstance(regression_selection, dict)
+            else {}
+        )
+
+        classification_benchmark = _benchmark_payload(
+            IA_CLASSIFICATION_REPORT,
+            metric="f1",
+            lower_is_better=False,
+        )
+
+        regression_benchmark = _benchmark_payload(
+            IA_REGRESSION_REPORT,
+            metric="mae",
+            lower_is_better=True,
+        )
+
+        return {
+            "available": True,
+            "status": (
+                "healthy"
+                if all(artifacts.values())
+                else "degraded"
+            ),
+            "version": manifest.get("version"),
+            "architecture": manifest.get(
+                "architecture"
+            ),
+            "horizons": manifest.get(
+                "forecast_horizons",
+                [],
+            ),
+            "final_test_start_year": manifest.get(
+                "final_test_target_start_year"
+            ),
+            "last_updated": datetime.fromtimestamp(
+                IA_MANIFEST.stat().st_mtime
+            ).isoformat(timespec="seconds"),
+            "artifacts": artifacts,
+
+            "classification": {
+                "model": classification.get(
+                    "selected_model"
+                ),
+                "selection": classification_selection,
+                "overall": classification_holdout.get(
+                    "overall",
+                    {},
+                ),
+                "by_horizon": classification_holdout.get(
+                    "by_horizon",
+                    {},
+                ),
+                "benchmark": classification_benchmark,
+            },
+
+            "regression": {
+                "model": regression.get(
+                    "selected_model"
+                ),
+                "baseline": regression.get(
+                    "selected_baseline"
+                ),
+                "unit": units.get("passengers"),
+                "selection": regression_selection,
+                "overall": regression_holdout.get(
+                    "overall",
+                    {},
+                ),
+                "baseline_metrics": (
+                    regression_holdout.get(
+                        "baseline_only",
+                        {},
+                    )
+                ),
+                "by_horizon": regression_holdout.get(
+                    "by_horizon",
+                    {},
+                ),
+                "benchmark": regression_benchmark,
+            },
+        }
+
+    except Exception:
+        return {
+            "available": False,
+            "status": "error",
+            "artifacts": artifacts,
+            "error": "Impossible de lire le manifest IA",
+        }
+
+
+def _ia_runtime_summary():
+    unavailable = {
+        "available": False,
+        "status": "unavailable",
+        "predictions_success": None,
+        "predictions_error": None,
+        "latency_p95_seconds": None,
+        "classification": {"total": 0, "distribution": {}},
+        "regression": {"total": 0, "distribution": {}},
+    }
+
+    try:
+        predictions_success = _prometheus_query(
+            'sum(obrail_ai_predictions_total{status="success"})'
+        )
+        predictions_error = _prometheus_query(
+            'sum(obrail_ai_predictions_total{status="error"})'
+        )
+        if predictions_success is None or predictions_error is None:
+            return unavailable
+
+        latency_p95 = _prometheus_query(
+            "histogram_quantile(0.95, "
+            "sum(rate(obrail_ai_inference_seconds_bucket[5m])) by (le))"
+        )
+        if latency_p95 is not None and not math.isfinite(latency_p95):
+            latency_p95 = None
+
+        classification_rows = _prometheus_vector(
+            "sum(obrail_ai_classification_results_total) by (label)"
+        )
+        regression_rows = _prometheus_vector(
+            "sum(obrail_ai_regression_results_total) by (trend)"
+        )
+        classification_distribution = {
+            row["metric"]["label"]: row["value"]
+            for row in classification_rows
+            if row.get("metric", {}).get("label")
+        }
+        regression_distribution = {
+            row["metric"]["trend"]: row["value"]
+            for row in regression_rows
+            if row.get("metric", {}).get("trend")
+        }
+
+        recent_errors = _prometheus_query(
+            'sum(increase(obrail_ai_predictions_total{status="error"}[5m]))'
+        )
+        predictions_observed = predictions_success + predictions_error
+        if predictions_observed <= 0:
+            status = "no_data"
+        elif recent_errors is not None and recent_errors > 0:
+            status = "incident"
+        elif latency_p95 is not None and latency_p95 > 1:
+            status = "warning"
+        else:
+            status = "healthy"
+
+        return {
+            "available": True,
+            "status": status,
+            "predictions_success": predictions_success,
+            "predictions_error": predictions_error,
+            "latency_p95_seconds": latency_p95,
+            "classification": {
+                "total": sum(classification_distribution.values()),
+                "distribution": classification_distribution,
+            },
+            "regression": {
+                "total": sum(regression_distribution.values()),
+                "distribution": regression_distribution,
+            },
+        }
+    except Exception:
+        return unavailable
 
 
 @router.get("/overview")
@@ -299,6 +739,8 @@ def get_internal_overview():
 
     active_targets = prometheus_targets.get("data", {}).get("activeTargets", []) if isinstance(prometheus_targets, dict) else []
     fastapi_target = next((target for target in active_targets if target.get("labels", {}).get("job") == "fastapi"), None)
+    ia = _ia_summary()
+    ia["runtime"] = _ia_runtime_summary()
 
     metrics = {
         "api_up": _prometheus_query('up{job="fastapi"}'),
@@ -324,11 +766,13 @@ def get_internal_overview():
             "available": grafana_url is not None,
             "dashboards": grafana_search if isinstance(grafana_search, list) else [],
             "dashboard_url": "http://localhost:3001/d/obrail-api-monitoring/obrail-api-monitoring",
+            "ia_dashboard_url": "http://localhost:3001/d/obrail-ia-monitoring/obrail-ia-monitoring",
         },
         "docker": _docker_status(),
         "ci_cd": _github_actions_status(),
         "db_totals": _db_totals(),
         "reports": reports,
+        "ia": ia,
     }
 
 
@@ -347,12 +791,38 @@ def run_diagnostic():
             "ran_at": _now(),
         }
 
-    result = _run_command([sys.executable, str(script)], cwd=str(script.parents[2]), timeout=60)
-    report = _reports_summary().get("diagnostic")
-    if not report:
-        report = _quick_diagnostic_report(result.get("error") or result.get("stderr"))
-        result["fallback"] = "quick_diagnostic_report"
+    report_candidates = _data_report_candidates("audit", "diagnostic_report.json")
+    mtimes_before = {
+        path: path.stat().st_mtime_ns
+        for path in report_candidates
+        if path.exists()
+    }
+    result = _run_command([sys.executable, str(script)], cwd=str(script.parents[2]), timeout=120)
+    fresh_path = next(
+        (
+            path
+            for path in report_candidates
+            if path.exists()
+            and path.stat().st_mtime_ns > mtimes_before.get(path, -1)
+        ),
+        None,
+    )
+
+    if not result.get("success"):
+        result["report"] = None
+        result["stale_report_ignored"] = any(path.exists() for path in report_candidates)
+        return result
+
+    report = _read_json(fresh_path) if fresh_path else None
+    if not isinstance(report, dict) or report.get("error"):
+        result["success"] = False
+        result["error"] = "Le diagnostic n'a pas produit de nouveau rapport JSON valide."
+        result["report"] = None
+        result["stale_report_ignored"] = any(path.exists() for path in report_candidates)
+        return result
+
     result["report"] = report
+    result["report_meta"] = _report_metadata(fresh_path, _latest_data_mtime_ns())
     return result
 
 
@@ -447,7 +917,7 @@ def stream_tests_category(category: str):
     front_root = PROJECT_ROOT / "platform" / "front" / "app"
     if not test_root.exists():
         test_root = Path("/app/test")
-    
+
     if not front_root.exists():
         front_root = Path("/app/frontend")
 
